@@ -3,6 +3,9 @@
 
 #include <common.h>
 #include <faiss/utils/distances.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #define NUM_X_VALUES 1001
 
@@ -40,9 +43,184 @@ inline void divide_array_by_constant(const float *array, float constant, float *
     }
 }
 
+namespace quake_geom_detail {
+
+#if defined(__AVX2__)
+inline float hsum256_ps(__m256 v) {
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_movehdup_ps(sum));
+    return _mm_cvtss_f32(sum);
+}
+
+inline __m256 fmadd256_ps(__m256 a, __m256 b, __m256 c) {
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
+#endif
+
+inline void fused_boundary_euclidean(const float *q, const float *c0, const float *cj,
+                                     int dim, float &v_norm_sq, float &cj_norm_sq, float &dot_qv) {
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 vn0 = _mm256_setzero_ps();
+    __m256 vn1 = _mm256_setzero_ps();
+    __m256 cn0 = _mm256_setzero_ps();
+    __m256 cn1 = _mm256_setzero_ps();
+    __m256 dq0 = _mm256_setzero_ps();
+    __m256 dq1 = _mm256_setzero_ps();
+
+    for (; i + 16 <= dim; i += 16) {
+        __m256 cj0 = _mm256_loadu_ps(cj + i);
+        __m256 cj1 = _mm256_loadu_ps(cj + i + 8);
+        __m256 v0 = _mm256_sub_ps(cj0, _mm256_loadu_ps(c0 + i));
+        __m256 v1 = _mm256_sub_ps(cj1, _mm256_loadu_ps(c0 + i + 8));
+        vn0 = fmadd256_ps(v0, v0, vn0);
+        vn1 = fmadd256_ps(v1, v1, vn1);
+        cn0 = fmadd256_ps(cj0, cj0, cn0);
+        cn1 = fmadd256_ps(cj1, cj1, cn1);
+        dq0 = fmadd256_ps(_mm256_loadu_ps(q + i), v0, dq0);
+        dq1 = fmadd256_ps(_mm256_loadu_ps(q + i + 8), v1, dq1);
+    }
+
+    __m256 vn = _mm256_add_ps(vn0, vn1);
+    __m256 cn = _mm256_add_ps(cn0, cn1);
+    __m256 dq = _mm256_add_ps(dq0, dq1);
+
+    for (; i + 8 <= dim; i += 8) {
+        __m256 cjv = _mm256_loadu_ps(cj + i);
+        __m256 vv = _mm256_sub_ps(cjv, _mm256_loadu_ps(c0 + i));
+        vn = fmadd256_ps(vv, vv, vn);
+        cn = fmadd256_ps(cjv, cjv, cn);
+        dq = fmadd256_ps(_mm256_loadu_ps(q + i), vv, dq);
+    }
+
+    float vn_s = hsum256_ps(vn);
+    float cn_s = hsum256_ps(cn);
+    float dq_s = hsum256_ps(dq);
+#else
+    float vn0 = 0.0f, vn1 = 0.0f, vn2 = 0.0f, vn3 = 0.0f;
+    float cn0 = 0.0f, cn1 = 0.0f, cn2 = 0.0f, cn3 = 0.0f;
+    float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
+    for (; i + 4 <= dim; i += 4) {
+        float c0_0 = cj[i], c0_1 = cj[i + 1], c0_2 = cj[i + 2], c0_3 = cj[i + 3];
+        float v0 = c0_0 - c0[i];
+        float v1 = c0_1 - c0[i + 1];
+        float v2 = c0_2 - c0[i + 2];
+        float v3 = c0_3 - c0[i + 3];
+        vn0 += v0 * v0; vn1 += v1 * v1; vn2 += v2 * v2; vn3 += v3 * v3;
+        cn0 += c0_0 * c0_0; cn1 += c0_1 * c0_1; cn2 += c0_2 * c0_2; cn3 += c0_3 * c0_3;
+        dq0 += q[i] * v0; dq1 += q[i + 1] * v1; dq2 += q[i + 2] * v2; dq3 += q[i + 3] * v3;
+    }
+    float vn_s = (vn0 + vn1) + (vn2 + vn3);
+    float cn_s = (cn0 + cn1) + (cn2 + cn3);
+    float dq_s = (dq0 + dq1) + (dq2 + dq3);
+#endif
+    for (; i < dim; ++i) {
+        float cji = cj[i];
+        float vi = cji - c0[i];
+        vn_s += vi * vi;
+        cn_s += cji * cji;
+        dq_s += q[i] * vi;
+    }
+    v_norm_sq = vn_s;
+    cj_norm_sq = cn_s;
+    dot_qv = dq_s;
+}
+
+inline void fused_boundary_spherical(const float *q, const float *c0, const float *cj,
+                                     int dim, float &v_norm_sq, float &dot_qv) {
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 vn0 = _mm256_setzero_ps();
+    __m256 vn1 = _mm256_setzero_ps();
+    __m256 dq0 = _mm256_setzero_ps();
+    __m256 dq1 = _mm256_setzero_ps();
+
+    for (; i + 16 <= dim; i += 16) {
+        __m256 v0 = _mm256_sub_ps(_mm256_loadu_ps(cj + i), _mm256_loadu_ps(c0 + i));
+        __m256 v1 = _mm256_sub_ps(_mm256_loadu_ps(cj + i + 8), _mm256_loadu_ps(c0 + i + 8));
+        vn0 = fmadd256_ps(v0, v0, vn0);
+        vn1 = fmadd256_ps(v1, v1, vn1);
+        dq0 = fmadd256_ps(_mm256_loadu_ps(q + i), v0, dq0);
+        dq1 = fmadd256_ps(_mm256_loadu_ps(q + i + 8), v1, dq1);
+    }
+
+    __m256 vn = _mm256_add_ps(vn0, vn1);
+    __m256 dq = _mm256_add_ps(dq0, dq1);
+
+    for (; i + 8 <= dim; i += 8) {
+        __m256 vv = _mm256_sub_ps(_mm256_loadu_ps(cj + i), _mm256_loadu_ps(c0 + i));
+        vn = fmadd256_ps(vv, vv, vn);
+        dq = fmadd256_ps(_mm256_loadu_ps(q + i), vv, dq);
+    }
+
+    float vn_s = hsum256_ps(vn);
+    float dq_s = hsum256_ps(dq);
+#else
+    float vn0 = 0.0f, vn1 = 0.0f, vn2 = 0.0f, vn3 = 0.0f;
+    float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
+    for (; i + 4 <= dim; i += 4) {
+        float v0 = cj[i] - c0[i];
+        float v1 = cj[i + 1] - c0[i + 1];
+        float v2 = cj[i + 2] - c0[i + 2];
+        float v3 = cj[i + 3] - c0[i + 3];
+        vn0 += v0 * v0; vn1 += v1 * v1; vn2 += v2 * v2; vn3 += v3 * v3;
+        dq0 += q[i] * v0; dq1 += q[i + 1] * v1; dq2 += q[i + 2] * v2; dq3 += q[i + 3] * v3;
+    }
+    float vn_s = (vn0 + vn1) + (vn2 + vn3);
+    float dq_s = (dq0 + dq1) + (dq2 + dq3);
+#endif
+    for (; i < dim; ++i) {
+        float vi = cj[i] - c0[i];
+        vn_s += vi * vi;
+        dq_s += q[i] * vi;
+    }
+    v_norm_sq = vn_s;
+    dot_qv = dq_s;
+}
+
+} // namespace quake_geom_detail
+
 inline float compute_norm(const float *array, int dimension) {
-    float sum = 0.0f;
-    for (int i = 0; i < dimension; i++) {
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    for (; i + 32 <= dimension; i += 32) {
+        __m256 a0 = _mm256_loadu_ps(array + i);
+        __m256 a1 = _mm256_loadu_ps(array + i + 8);
+        __m256 a2 = _mm256_loadu_ps(array + i + 16);
+        __m256 a3 = _mm256_loadu_ps(array + i + 24);
+        s0 = quake_geom_detail::fmadd256_ps(a0, a0, s0);
+        s1 = quake_geom_detail::fmadd256_ps(a1, a1, s1);
+        s2 = quake_geom_detail::fmadd256_ps(a2, a2, s2);
+        s3 = quake_geom_detail::fmadd256_ps(a3, a3, s3);
+    }
+    __m256 s = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    for (; i + 8 <= dimension; i += 8) {
+        __m256 a = _mm256_loadu_ps(array + i);
+        s = quake_geom_detail::fmadd256_ps(a, a, s);
+    }
+    float sum = quake_geom_detail::hsum256_ps(s);
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (; i + 4 <= dimension; i += 4) {
+        s0 += array[i] * array[i];
+        s1 += array[i + 1] * array[i + 1];
+        s2 += array[i + 2] * array[i + 2];
+        s3 += array[i + 3] * array[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+#endif
+    for (; i < dimension; i++) {
         sum += array[i] * array[i];
     }
     return std::sqrt(sum);
@@ -167,19 +345,22 @@ compute_boundary_distances(const Tensor&               query,
                            std::vector<float*>&        centroids,
                            bool                        euclidean)
 {
+    std::vector<float> dist(centroids.size(), 0.0f);
+    if (centroids.size() <= 1) {
+        return dist;
+    }
+
     const int   dim = query.size(0);
     const float* q  = query.data_ptr<float>();
-
     const float* c0 = centroids[0];
-    std::vector<float> dist(centroids.size(), 0.0f);
-
-    std::vector<float> v(dim);          // c_j - c0
-    std::vector<float> m(dim);          // midpoint for IP
+    const float c0_norm_sq = (euclidean && c0 != nullptr)
+        ? faiss::fvec_inner_product(c0, c0, dim)
+        : 0.0f;
 
     for (std::size_t j = 1; j < centroids.size(); ++j) {
         const float* cj = centroids[j];
 
-        if (centroids[j] == nullptr) {
+        if (cj == nullptr) {
             if (euclidean) {
                 dist[j] = std::numeric_limits<float>::infinity();
             } else {
@@ -190,17 +371,19 @@ compute_boundary_distances(const Tensor&               query,
 
         if (euclidean) {
             /* plane distance d = |q·v − b| / ||v|| ,  b = ½(||cj||²−||c0||²) */
-            faiss::fvec_sub(dim, cj, c0, v.data());
-            float v_norm = std::sqrt(faiss::fvec_inner_product(v.data(), v.data(), dim));
-            float b = 0.5f * (faiss::fvec_inner_product(cj, cj, dim) -
-                              faiss::fvec_inner_product(c0, c0, dim));
-            float dot_qv = faiss::fvec_inner_product(q, v.data(), dim);
+            float v_norm_sq = 0.0f;
+            float cj_norm_sq = 0.0f;
+            float dot_qv = 0.0f;
+            quake_geom_detail::fused_boundary_euclidean(q, c0, cj, dim, v_norm_sq, cj_norm_sq, dot_qv);
+            float v_norm = std::sqrt(v_norm_sq);
+            float b = 0.5f * (cj_norm_sq - c0_norm_sq);
             dist[j] = std::fabs(dot_qv - b) / (v_norm + 1e-12f);
         } else {
-            faiss::fvec_sub(dim, cj, c0, v.data());           // v = cj - c0
-            float v_norm = std::sqrt(faiss::fvec_inner_product(v.data(), v.data(), dim));
-            divide_array_by_constant(v.data(), v_norm, v.data(), dim);   // v̂
-            float s = std::fabs(faiss::fvec_inner_product(q, v.data(), dim));
+            float v_norm_sq = 0.0f;
+            float dot_qv = 0.0f;
+            quake_geom_detail::fused_boundary_spherical(q, c0, cj, dim, v_norm_sq, dot_qv);
+            float v_norm = std::sqrt(v_norm_sq);
+            float s = std::fabs(dot_qv / v_norm);
             s = std::clamp(s, 0.0f, 1.0f);
             dist[j] = std::asin(s);                      // 0–π/2
         }

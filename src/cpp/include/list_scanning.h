@@ -362,10 +362,15 @@ inline void scan_list_no_ids_l2(const float *query_vec,
                                       TopkBuffer &buffer,
                                       float pivot) {
     const float *vec = list_vecs;
+    const bool use_sq_filter = (pivot >= 0.0f) && std::isfinite(pivot);
+    const float pivot_sq = use_sq_filter ? pivot * pivot : 0.0f;
     for (int l = 0; l < list_size; l++) {
-        float dist = sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
-        if (dist < pivot) {
-            buffer.add(dist, l);
+        float d2 = faiss::fvec_L2sqr(query_vec, vec, d);
+        if (!use_sq_filter || d2 <= pivot_sq) {
+            float dist = std::sqrt(d2);
+            if (dist < pivot) {
+                buffer.add(dist, l);
+            }
         }
         vec += d;
     }
@@ -396,10 +401,15 @@ inline void scan_list_with_ids_l2(const float *query_vec,
                                         TopkBuffer &buffer,
                                         float pivot) {
     const float *vec = list_vecs;
+    const bool use_sq_filter = (pivot >= 0.0f) && std::isfinite(pivot);
+    const float pivot_sq = use_sq_filter ? pivot * pivot : 0.0f;
     for (int l = 0; l < list_size; l++) {
-        float dist = sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
-        if (dist < pivot) {
-            buffer.add(dist, list_ids[l]);
+        float d2 = faiss::fvec_L2sqr(query_vec, vec, d);
+        if (!use_sq_filter || d2 <= pivot_sq) {
+            float dist = std::sqrt(d2);
+            if (dist < pivot) {
+                buffer.add(dist, list_ids[l]);
+            }
         }
         vec += d;
     }
